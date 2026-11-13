@@ -144,6 +144,24 @@ namespace sd::pipeline {
         return padded;
     }
 
+    // diffusers' SD3 ControlNet pipeline: the latent of the control image times scaling_factor, without the
+    // shift_factor the SD3 latents otherwise get. diffusers samples the latent distribution; this takes its mean.
+    static sd::Tensor<float> encode_sd3_control_latent(StableDiffusionGGML* sd, const sd::Tensor<float>& control_rgb) {
+        sd::Tensor<float> vae_output = sd->first_stage_model->encode(sd->n_threads,
+                                                                     control_rgb,
+                                                                     sd->vae_tiling_params,
+                                                                     sd->circular_x,
+                                                                     sd->circular_y);
+        if (vae_output.empty()) {
+            LOG_ERROR("failed to encode control image");
+            return {};
+        }
+        sd::Tensor<float> mean = sd::ops::chunk(vae_output, 2, 2)[0];
+        // vae_to_diffusion_latents is (x - shift_factor) * scale_factor; its value at 0 cancels the shift
+        return sd->first_stage_model->vae_to_diffusion_latents(mean) -
+               sd->first_stage_model->vae_to_diffusion_latents(sd::zeros<float>(mean.shape()));
+    }
+
     static std::optional<ImageGenerationLatents> prepare_image_generation_latents(StableDiffusionGGML* sd,
                                                                                   const sd_img_gen_params_t* sd_img_gen_params,
                                                                                   GenerationRequest* request,
@@ -287,6 +305,11 @@ namespace sd::pipeline {
             } else if (sd_version_is_z_image(sd->version)) {
                 LOG_WARN("control image provided but the z-image model has no control net; ignoring");
                 control_image_tensor = {};
+            } else if (sd_version_is_sd3(sd->version) && sd->control_net != nullptr) {
+                control_image_tensor = encode_sd3_control_latent(sd, control_image_tensor);
+                if (control_image_tensor.empty()) {
+                    return std::nullopt;
+                }
             } else {
                 control_latent = sd->encode_first_stage(control_image_tensor);
                 if (control_latent.empty()) {

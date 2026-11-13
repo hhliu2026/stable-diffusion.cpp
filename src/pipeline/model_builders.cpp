@@ -253,10 +253,11 @@ namespace sd::model_builders {
         if (!ensure_backend_pair(ctx.backends, SDBackendModule::CONTROL_NET)) {
             return false;
         }
+        // SD3 ControlNet tensors reuse the MMDiT names, so they sit under their own prefix
         auto control_net = std::make_shared<ControlNet>(ctx.backends.runtime_backend(SDBackendModule::CONTROL_NET),
                                                         tensor_storage_map,
                                                         version,
-                                                        "",
+                                                        sd_version_is_sd3(version) ? "controlnet" : "",
                                                         weight_manager);
         control_net->set_scale_overrides(sd_ctx_params->linear_scale, sd_ctx_params->attn_scale);
         runner = std::move(control_net);

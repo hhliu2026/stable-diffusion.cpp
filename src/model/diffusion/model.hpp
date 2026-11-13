@@ -76,7 +76,9 @@ struct UNetDiffusionExtra {
 };
 
 struct SkipLayerDiffusionExtra {
-    const std::vector<int>* skip_layers = nullptr;
+    const std::vector<int>* skip_layers            = nullptr;
+    const std::vector<sd::Tensor<float>>* controls = nullptr;  // SD3 ControlNet residuals
+    float control_strength                         = 0.f;
 };
 
 struct FluxDiffusionExtra {

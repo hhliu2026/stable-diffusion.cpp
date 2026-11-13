@@ -2,6 +2,7 @@
 #define __SD_MODEL_DIFFUSION_CONTROL_HPP__
 
 #include "model/common/block.hpp"
+#include "model/diffusion/mmdit.hpp"
 
 // Match main UNet's MAX_GRAPH_SIZE so SDXL ControlNet (transformer_depth={1,2,10}) fits.
 #define CONTROL_NET_GRAPH_SIZE MAX_GRAPH_SIZE
@@ -306,9 +307,106 @@ public:
     }
 };
 
+/*
+    =================================== SD3 ControlNet ===================================
+    Reference: diffusers SD3ControlNetModel (InstantX/SD3-Controlnet-*)
+
+    A short MMDiT: the patch embedding of the noisy latent plus pos_embed_input(control latent) runs through
+    `depth` joint blocks, none of them pre-only, and every block's image stream goes through the
+    controlnet_blocks.i projection to give one residual for the main MMDiT. The tensors keep the MMDiT names
+    under the runner prefix ("controlnet.").
+*/
+class SD3ControlNetBlock : public MMDiT {
+public:
+    static MMDiTConfig detect_config(const String2TensorStorage& tensor_storage_map, const std::string& prefix) {
+        MMDiTConfig config = MMDiTConfig::detect_from_weights(tensor_storage_map, prefix);
+        // detect_from_weights never goes below its default depth of 24 (SD3 Medium)
+        const std::string block_prefix = prefix + ".joint_blocks.";
+        config.depth                   = 0;
+        for (const auto& [name, tensor_storage] : tensor_storage_map) {
+            if (starts_with(name, block_prefix)) {
+                config.depth = std::max<int64_t>(config.depth, atoi(name.c_str() + block_prefix.size()) + 1);
+            }
+        }
+        return config;
+    }
+
+    explicit SD3ControlNetBlock(MMDiTConfig config = {})
+        : MMDiT(config) {
+        // MMDiT derives the head count from its depth (24 heads for the 24-block SD3 Medium); the ControlNet
+        // is shallower but keeps the 64-dim heads
+        int64_t num_heads = config.hidden_size / 64;
+        blocks.erase("final_layer");
+        for (int i = 0; i < config.depth; i++) {
+            blocks["joint_blocks." + std::to_string(i)]      = std::make_shared<JointBlock>(config.hidden_size,
+                                                                                            num_heads,
+                                                                                            config.mlp_ratio,
+                                                                                            config.qk_norm,
+                                                                                            true);
+            blocks["controlnet_blocks." + std::to_string(i)] = std::make_shared<Linear>(config.hidden_size, config.hidden_size);
+        }
+        blocks["pos_embed_input"] = std::make_shared<PatchEmbed>(config.input_size,
+                                                                 config.patch_size,
+                                                                 config.in_channels,
+                                                                 config.hidden_size,
+                                                                 true);
+    }
+
+    std::vector<ggml_tensor*> forward(GGMLRunnerContext* ctx,
+                                      ggml_tensor* x,
+                                      ggml_tensor* hint,
+                                      ggml_tensor* guided_hint,
+                                      ggml_tensor* t,
+                                      ggml_tensor* context,
+                                      ggml_tensor* y) {
+        // x: [N, C, H, W] noisy latent
+        // hint: [N, C, H, W] control latent, VAE mean * scaling_factor
+        // guided_hint: pos_embed_input(hint) of an earlier call, [N, H*W/4, hidden_size], or nullptr
+        // t: [N, ]
+        // context: [N, L, context_size]
+        // y: [N, adm_in_channels]
+        // return: {pos_embed_input(hint), residual 0, ..., residual depth-1}, each [N, H*W/4, hidden_size]
+        auto x_embedder       = std::dynamic_pointer_cast<PatchEmbed>(blocks["x_embedder"]);
+        auto t_embedder       = std::dynamic_pointer_cast<TimestepEmbedder>(blocks["t_embedder"]);
+        auto y_embedder       = std::dynamic_pointer_cast<VectorEmbedder>(blocks["y_embedder"]);
+        auto context_embedder = std::dynamic_pointer_cast<Linear>(blocks["context_embedder"]);
+        auto pos_embed_input  = std::dynamic_pointer_cast<PatchEmbed>(blocks["pos_embed_input"]);
+
+        int64_t W = x->ne[0];
+        int64_t H = x->ne[1];
+
+        x = ggml_add(ctx->ggml_ctx, x_embedder->forward(ctx, x), cropped_pos_embed(ctx->ggml_ctx, H, W));
+
+        // force_zeros_for_pooled_projection: the InstantX ControlNets were trained with zero pooled embeddings
+        GGML_ASSERT(y != nullptr);
+        auto c = t_embedder->forward(ctx, t);
+        c      = ggml_add(ctx->ggml_ctx, c, y_embedder->forward(ctx, ggml_scale(ctx->ggml_ctx, y, 0.f)));
+
+        context = context_embedder->forward(ctx, context);
+
+        if (guided_hint == nullptr) {
+            guided_hint = pos_embed_input->forward(ctx, hint);
+        }
+        x = ggml_add(ctx->ggml_ctx, x, guided_hint);
+
+        std::vector<ggml_tensor*> outs = {guided_hint};
+        for (int i = 0; i < config.depth; i++) {
+            auto block            = std::dynamic_pointer_cast<JointBlock>(blocks["joint_blocks." + std::to_string(i)]);
+            auto controlnet_block = std::dynamic_pointer_cast<Linear>(blocks["controlnet_blocks." + std::to_string(i)]);
+
+            auto context_x = block->forward(ctx, context, x, c);
+            context        = context_x.first;
+            x              = context_x.second;
+            outs.push_back(controlnet_block->forward(ctx, x));
+        }
+        return outs;
+    }
+};
+
 struct ControlNet : public GGMLRunner {
     SDVersion version = VERSION_SD1;
     ControlNetBlock control_net;
+    std::shared_ptr<SD3ControlNetBlock> sd3_control_net;
     std::string weight_prefix;
 
     std::vector<ggml_tensor*> control_outputs_ggml;
@@ -326,7 +424,12 @@ struct ControlNet : public GGMLRunner {
                const std::string& prefix                           = "",
                std::shared_ptr<RunnerWeightManager> weight_manager = nullptr)
         : GGMLRunner(backend, weight_manager), version(version), control_net(version), weight_prefix(prefix) {
-        control_net.init(params_ctx, tensor_storage_map, prefix);
+        if (sd_version_is_sd3(version)) {
+            sd3_control_net = std::make_shared<SD3ControlNetBlock>(SD3ControlNetBlock::detect_config(tensor_storage_map, prefix));
+            sd3_control_net->init(params_ctx, tensor_storage_map, prefix);
+        } else {
+            control_net.init(params_ctx, tensor_storage_map, prefix);
+        }
     }
 
     ~ControlNet() override {
@@ -346,7 +449,11 @@ struct ControlNet : public GGMLRunner {
     }
 
     void get_param_tensors(std::map<std::string, ggml_tensor*>& tensors) {
-        control_net.get_param_tensors(tensors, weight_prefix);
+        if (sd3_control_net) {
+            sd3_control_net->get_param_tensors(tensors, weight_prefix);
+        } else {
+            control_net.get_param_tensors(tensors, weight_prefix);
+        }
     }
 
     ggml_cgraph* build_graph(const sd::Tensor<float>& x_tensor,
@@ -378,13 +485,20 @@ struct ControlNet : public GGMLRunner {
 
         auto runner_ctx = get_context(gf);
 
-        auto outs = control_net.forward(&runner_ctx,
-                                        x,
-                                        hint,
-                                        guided_hint_input,
-                                        timesteps,
-                                        context,
-                                        y);
+        auto outs = sd3_control_net ? sd3_control_net->forward(&runner_ctx,
+                                                               x,
+                                                               hint,
+                                                               guided_hint_input,
+                                                               timesteps,
+                                                               context,
+                                                               y)
+                                    : control_net.forward(&runner_ctx,
+                                                          x,
+                                                          hint,
+                                                          guided_hint_input,
+                                                          timesteps,
+                                                          context,
+                                                          y);
 
         if (guided_hint_input == nullptr && !outs.empty()) {
             guided_hint_output_ggml = outs[0];

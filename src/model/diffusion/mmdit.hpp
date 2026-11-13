@@ -856,10 +856,13 @@ public:
                                           ggml_tensor* x,
                                           ggml_tensor* c_mod,
                                           ggml_tensor* context,
-                                          std::vector<int> skip_layers = std::vector<int>()) {
+                                          std::vector<int> skip_layers              = std::vector<int>(),
+                                          const std::vector<ggml_tensor*>& controls = {},
+                                          float control_strength                    = 1.f) {
         // x: [N, H*W, hidden_size]
         // context: [N, n_context, d_context]
         // c: [N, hidden_size]
+        // controls: ControlNet residuals, each [N, H*W, hidden_size]
         // return: [N, N*W, patch_size * patch_size * out_channels]
         auto final_layer = std::dynamic_pointer_cast<FinalLayer>(blocks["final_layer"]);
 
@@ -874,6 +877,16 @@ public:
             auto context_x = block->forward(ctx, context, x, c_mod);
             context        = context_x.first;
             x              = context_x.second;
+            // diffusers SD3Transformer2DModel: every block but the pre-only last one adds residual
+            // int(i / (depth / n)) of the n ControlNet outputs
+            if (!controls.empty() && i < config.depth - 1) {
+                float interval = static_cast<float>(config.depth) / static_cast<float>(controls.size());
+                auto residual  = controls[static_cast<size_t>(static_cast<float>(i) / interval)];
+                if (control_strength != 1.f) {
+                    residual = ggml_scale(ctx->ggml_ctx, residual, control_strength);
+                }
+                x = ggml_add(ctx->ggml_ctx, x, residual);
+            }
             sd::ggml_graph_cut::mark_graph_cut(context, "mmdit.joint_blocks." + std::to_string(i), "context");
             sd::ggml_graph_cut::mark_graph_cut(x, "mmdit.joint_blocks." + std::to_string(i), "x");
         }
@@ -886,9 +899,11 @@ public:
     ggml_tensor* forward(GGMLRunnerContext* ctx,
                          ggml_tensor* x,
                          ggml_tensor* t,
-                         ggml_tensor* y               = nullptr,
-                         ggml_tensor* context         = nullptr,
-                         std::vector<int> skip_layers = std::vector<int>()) {
+                         ggml_tensor* y                            = nullptr,
+                         ggml_tensor* context                      = nullptr,
+                         std::vector<int> skip_layers              = std::vector<int>(),
+                         const std::vector<ggml_tensor*>& controls = {},
+                         float control_strength                    = 1.f) {
         // Forward pass of DiT.
         // x: (N, C, H, W) tensor of spatial inputs (images or latent representations of images)
         // t: (N,) tensor of diffusion timesteps
@@ -924,7 +939,7 @@ public:
             sd::ggml_graph_cut::mark_graph_cut(context, "mmdit.prelude", "context");
         }
 
-        x = forward_core_with_concat(ctx, x, c, context, skip_layers);  // (N, H*W, patch_size ** 2 * out_channels)
+        x = forward_core_with_concat(ctx, x, c, context, skip_layers, controls, control_strength);  // (N, H*W, patch_size ** 2 * out_channels)
 
         x = DiT::unpatchify_and_crop(ctx->ggml_ctx, x, H, W, config.patch_size, config.patch_size, /*patch_last*/ false);  // [N, C, H, W]
 
@@ -955,15 +970,21 @@ struct MMDiTRunner : public DiffusionModelRunner {
 
     ggml_cgraph* build_graph(const sd::Tensor<float>& x_tensor,
                              const sd::Tensor<float>& timesteps_tensor,
-                             const sd::Tensor<float>& context_tensor = {},
-                             const sd::Tensor<float>& y_tensor       = {},
-                             std::vector<int> skip_layers            = std::vector<int>()) {
+                             const sd::Tensor<float>& context_tensor        = {},
+                             const sd::Tensor<float>& y_tensor              = {},
+                             std::vector<int> skip_layers                   = std::vector<int>(),
+                             const std::vector<sd::Tensor<float>>& controls = {},
+                             float control_strength                         = 1.f) {
         ggml_cgraph* gf = new_graph_custom(MMDIT_GRAPH_SIZE);
 
         ggml_tensor* x         = make_input(x_tensor);
         ggml_tensor* timesteps = make_input(timesteps_tensor);
         ggml_tensor* context   = make_optional_input(context_tensor);
         ggml_tensor* y         = make_optional_input(y_tensor);
+        std::vector<ggml_tensor*> control_inputs;
+        for (const auto& control : controls) {
+            control_inputs.push_back(make_input(control));
+        }
 
         auto runner_ctx  = get_context();
         ggml_tensor* out = mmdit.forward(&runner_ctx,
@@ -971,7 +992,9 @@ struct MMDiTRunner : public DiffusionModelRunner {
                                          timesteps,
                                          y,
                                          context,
-                                         skip_layers);
+                                         skip_layers,
+                                         control_inputs,
+                                         control_strength);
 
         ggml_build_forward_expand(gf, out);
 
@@ -981,15 +1004,18 @@ struct MMDiTRunner : public DiffusionModelRunner {
     sd::Tensor<float> compute(int n_threads,
                               const sd::Tensor<float>& x,
                               const sd::Tensor<float>& timesteps,
-                              const sd::Tensor<float>& context = {},
-                              const sd::Tensor<float>& y       = {},
-                              std::vector<int> skip_layers     = std::vector<int>()) {
+                              const sd::Tensor<float>& context               = {},
+                              const sd::Tensor<float>& y                     = {},
+                              std::vector<int> skip_layers                   = std::vector<int>(),
+                              const std::vector<sd::Tensor<float>>& controls = {},
+                              float control_strength                         = 1.f) {
         // x: [N, in_channels, h, w]
         // timesteps: [N, ]
         // context: [N, max_position, hidden_size]([N, 154, 4096]) or [1, max_position, hidden_size]
         // y: [N, adm_in_channels] or [1, adm_in_channels]
+        // controls: SD3 ControlNet residuals, each [N, h*w/4, hidden_size]
         auto get_graph = [&]() -> ggml_cgraph* {
-            return build_graph(x, timesteps, context, y, skip_layers);
+            return build_graph(x, timesteps, context, y, skip_layers, controls, control_strength);
         };
 
         return restore_trailing_singleton_dims(GGMLRunner::compute(get_graph, n_threads, false), x.dim());
@@ -1001,12 +1027,15 @@ struct MMDiTRunner : public DiffusionModelRunner {
         GGML_ASSERT(diffusion_params.timesteps != nullptr);
         const auto* extra = diffusion_extra_as<SkipLayerDiffusionExtra>(diffusion_params);
         static const std::vector<int> empty_skip_layers;
+        static const std::vector<sd::Tensor<float>> empty_controls;
         return compute(n_threads,
                        *diffusion_params.x,
                        *diffusion_params.timesteps,
                        tensor_or_empty(diffusion_params.context),
                        tensor_or_empty(diffusion_params.y),
-                       extra->skip_layers ? *extra->skip_layers : empty_skip_layers);
+                       extra->skip_layers ? *extra->skip_layers : empty_skip_layers,
+                       extra->controls ? *extra->controls : empty_controls,
+                       extra->control_strength);
     }
 
     void test() {
