@@ -315,9 +315,46 @@ public:
     `depth` joint blocks, none of them pre-only, and every block's image stream goes through the
     controlnet_blocks.i projection to give one residual for the main MMDiT. The tensors keep the MMDiT names
     under the runner prefix ("controlnet.").
+
+    Without joint attention (joint_attention_dim None, no context_embedder) the ControlNet never sees the text:
+    every block is only the image stream, joint_blocks.i.x_block, self-attending over the image tokens.
 */
+struct SD3ControlNetAttnBlock : public GGMLBlock {
+    // diffusers SD3SingleTransformerBlock as the controlnet-union export has it: no feed-forward, so of the six
+    // adaLN chunks only shift, scale and gate of the attention are read
+    int64_t num_heads;
+
+    SD3ControlNetAttnBlock(int64_t hidden_size, int64_t num_heads, const std::string& qk_norm)
+        : num_heads(num_heads) {
+        blocks["norm1"]              = std::make_shared<LayerNorm>(hidden_size, 1e-06f, false);
+        blocks["attn"]               = std::make_shared<SelfAttention>(hidden_size, num_heads, qk_norm, true);
+        blocks["adaLN_modulation.1"] = std::make_shared<Linear>(hidden_size, 6 * hidden_size);
+    }
+
+    ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x, ggml_tensor* c) {
+        // x: [N, n_token, hidden_size]
+        // c: [N, hidden_size]
+        auto norm1              = std::dynamic_pointer_cast<LayerNorm>(blocks["norm1"]);
+        auto attn               = std::dynamic_pointer_cast<SelfAttention>(blocks["attn"]);
+        auto adaLN_modulation_1 = std::dynamic_pointer_cast<Linear>(blocks["adaLN_modulation.1"]);
+
+        auto m     = adaLN_modulation_1->forward(ctx, ggml_silu(ctx->ggml_ctx, c));  // [N, 6 * hidden_size]
+        auto m_vec = ggml_ext_chunk(ctx->ggml_ctx, m, 6, 0);
+        auto gate  = ggml_reshape_3d(ctx->ggml_ctx, m_vec[2], m_vec[2]->ne[0], 1, m_vec[2]->ne[1]);  // [N, 1, hidden_size]
+
+        auto attn_out = attn->forward(ctx, modulate(ctx, norm1->forward(ctx, x), m_vec[0], m_vec[1]));
+        return ggml_add(ctx->ggml_ctx, x, ggml_mul(ctx->ggml_ctx, attn_out, gate));
+    }
+};
+
 class SD3ControlNetBlock : public MMDiT {
 public:
+    bool joint_attention;
+
+    static bool detect_joint_attention(const String2TensorStorage& tensor_storage_map, const std::string& prefix) {
+        return tensor_storage_map.find(prefix + ".context_embedder.weight") != tensor_storage_map.end();
+    }
+
     static MMDiTConfig detect_config(const String2TensorStorage& tensor_storage_map, const std::string& prefix) {
         MMDiTConfig config = MMDiTConfig::detect_from_weights(tensor_storage_map, prefix);
         // detect_from_weights never goes below its default depth of 24 (SD3 Medium)
@@ -331,18 +368,23 @@ public:
         return config;
     }
 
-    explicit SD3ControlNetBlock(MMDiTConfig config = {})
-        : MMDiT(config) {
+    explicit SD3ControlNetBlock(MMDiTConfig config = {}, bool joint_attention = true)
+        : MMDiT(config), joint_attention(joint_attention) {
         // MMDiT derives the head count from its depth (24 heads for the 24-block SD3 Medium); the ControlNet
         // is shallower but keeps the 64-dim heads
         int64_t num_heads = config.hidden_size / 64;
         blocks.erase("final_layer");
+        if (!joint_attention) {
+            blocks.erase("context_embedder");
+        }
         for (int i = 0; i < config.depth; i++) {
-            blocks["joint_blocks." + std::to_string(i)]      = std::make_shared<JointBlock>(config.hidden_size,
-                                                                                            num_heads,
-                                                                                            config.mlp_ratio,
-                                                                                            config.qk_norm,
-                                                                                            true);
+            const std::string block = "joint_blocks." + std::to_string(i);
+            blocks.erase(block);
+            if (joint_attention) {
+                blocks[block] = std::make_shared<JointBlock>(config.hidden_size, num_heads, config.mlp_ratio, config.qk_norm, true);
+            } else {
+                blocks[block + ".x_block"] = std::make_shared<SD3ControlNetAttnBlock>(config.hidden_size, num_heads, config.qk_norm);
+            }
             blocks["controlnet_blocks." + std::to_string(i)] = std::make_shared<Linear>(config.hidden_size, config.hidden_size);
         }
         blocks["pos_embed_input"] = std::make_shared<PatchEmbed>(config.input_size,
@@ -363,14 +405,13 @@ public:
         // hint: [N, C, H, W] control latent, VAE mean * scaling_factor
         // guided_hint: pos_embed_input(hint) of an earlier call, [N, H*W/4, hidden_size], or nullptr
         // t: [N, ]
-        // context: [N, L, context_size]
+        // context: [N, L, context_size], unused without joint attention
         // y: [N, adm_in_channels]
         // return: {pos_embed_input(hint), residual 0, ..., residual depth-1}, each [N, H*W/4, hidden_size]
-        auto x_embedder       = std::dynamic_pointer_cast<PatchEmbed>(blocks["x_embedder"]);
-        auto t_embedder       = std::dynamic_pointer_cast<TimestepEmbedder>(blocks["t_embedder"]);
-        auto y_embedder       = std::dynamic_pointer_cast<VectorEmbedder>(blocks["y_embedder"]);
-        auto context_embedder = std::dynamic_pointer_cast<Linear>(blocks["context_embedder"]);
-        auto pos_embed_input  = std::dynamic_pointer_cast<PatchEmbed>(blocks["pos_embed_input"]);
+        auto x_embedder      = std::dynamic_pointer_cast<PatchEmbed>(blocks["x_embedder"]);
+        auto t_embedder      = std::dynamic_pointer_cast<TimestepEmbedder>(blocks["t_embedder"]);
+        auto y_embedder      = std::dynamic_pointer_cast<VectorEmbedder>(blocks["y_embedder"]);
+        auto pos_embed_input = std::dynamic_pointer_cast<PatchEmbed>(blocks["pos_embed_input"]);
 
         int64_t W = x->ne[0];
         int64_t H = x->ne[1];
@@ -382,7 +423,10 @@ public:
         auto c = t_embedder->forward(ctx, t);
         c      = ggml_add(ctx->ggml_ctx, c, y_embedder->forward(ctx, ggml_scale(ctx->ggml_ctx, y, 0.f)));
 
-        context = context_embedder->forward(ctx, context);
+        if (joint_attention) {
+            auto context_embedder = std::dynamic_pointer_cast<Linear>(blocks["context_embedder"]);
+            context               = context_embedder->forward(ctx, context);
+        }
 
         if (guided_hint == nullptr) {
             guided_hint = pos_embed_input->forward(ctx, hint);
@@ -391,12 +435,16 @@ public:
 
         std::vector<ggml_tensor*> outs = {guided_hint};
         for (int i = 0; i < config.depth; i++) {
-            auto block            = std::dynamic_pointer_cast<JointBlock>(blocks["joint_blocks." + std::to_string(i)]);
-            auto controlnet_block = std::dynamic_pointer_cast<Linear>(blocks["controlnet_blocks." + std::to_string(i)]);
+            const std::string block = "joint_blocks." + std::to_string(i);
+            auto controlnet_block   = std::dynamic_pointer_cast<Linear>(blocks["controlnet_blocks." + std::to_string(i)]);
 
-            auto context_x = block->forward(ctx, context, x, c);
-            context        = context_x.first;
-            x              = context_x.second;
+            if (joint_attention) {
+                auto context_x = std::dynamic_pointer_cast<JointBlock>(blocks[block])->forward(ctx, context, x, c);
+                context        = context_x.first;
+                x              = context_x.second;
+            } else {
+                x = std::dynamic_pointer_cast<SD3ControlNetAttnBlock>(blocks[block + ".x_block"])->forward(ctx, x, c);
+            }
             outs.push_back(controlnet_block->forward(ctx, x));
         }
         return outs;
@@ -425,7 +473,8 @@ struct ControlNet : public GGMLRunner {
                std::shared_ptr<RunnerWeightManager> weight_manager = nullptr)
         : GGMLRunner(backend, weight_manager), version(version), control_net(version), weight_prefix(prefix) {
         if (sd_version_is_sd3(version)) {
-            sd3_control_net = std::make_shared<SD3ControlNetBlock>(SD3ControlNetBlock::detect_config(tensor_storage_map, prefix));
+            sd3_control_net = std::make_shared<SD3ControlNetBlock>(SD3ControlNetBlock::detect_config(tensor_storage_map, prefix),
+                                                                   SD3ControlNetBlock::detect_joint_attention(tensor_storage_map, prefix));
             sd3_control_net->init(params_ctx, tensor_storage_map, prefix);
         } else {
             control_net.init(params_ctx, tensor_storage_map, prefix);
