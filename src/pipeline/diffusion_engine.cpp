@@ -2926,6 +2926,10 @@ int StableDiffusionGGML::get_image_channels() const {
     return find_model_definition(version)->geometry.image_channels;
 }
 
+int64_t StableDiffusionGGML::get_sd3_control_hint_channels() const {
+    return control_net ? control_net->sd3_hint_channels() : 0;
+}
+
 int StableDiffusionGGML::get_image_seq_len(int h, int w) {
     int vae_scale_factor = get_vae_scale_factor();
     return (h / vae_scale_factor) * (w / vae_scale_factor);

@@ -877,11 +877,13 @@ public:
             auto context_x = block->forward(ctx, context, x, c_mod);
             context        = context_x.first;
             x              = context_x.second;
-            // diffusers SD3Transformer2DModel: every block but the pre-only last one adds residual
-            // int(i / (depth / n)) of the n ControlNet outputs
+            // diffusers SD3Transformer2DModel up to 0.31, which the SD3 ControlNets were trained with: every
+            // block but the pre-only last one adds residual i / (depth / n) of the n ControlNet outputs, in
+            // integers. For 6 or 12 outputs that equals the int(i / (depth / n)) of later versions; the 23 of the
+            // inpainting ControlNet go one per block.
             if (!controls.empty() && i < config.depth - 1) {
-                float interval = static_cast<float>(config.depth) / static_cast<float>(controls.size());
-                auto residual  = controls[static_cast<size_t>(static_cast<float>(i) / interval)];
+                size_t interval = std::max<size_t>(1, static_cast<size_t>(config.depth) / controls.size());
+                auto residual   = controls[std::min(static_cast<size_t>(i) / interval, controls.size() - 1)];
                 if (control_strength != 1.f) {
                     residual = ggml_scale(ctx->ggml_ctx, residual, control_strength);
                 }

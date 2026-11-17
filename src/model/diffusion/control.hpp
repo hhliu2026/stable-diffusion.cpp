@@ -318,6 +318,9 @@ public:
 
     Without joint attention (joint_attention_dim None, no context_embedder) the ControlNet never sees the text:
     every block is only the image stream, joint_blocks.i.x_block, self-attending over the image tokens.
+
+    The inpainting ControlNet (alimama-creative/SD3-Controlnet-Inpainting, extra_conditioning_channels 1) takes
+    a 17-channel hint: the latent of the masked image and 1 - mask at the latent size.
 */
 struct SD3ControlNetAttnBlock : public GGMLBlock {
     // diffusers SD3SingleTransformerBlock as the controlnet-union export has it: no feed-forward, so of the six
@@ -350,9 +353,15 @@ struct SD3ControlNetAttnBlock : public GGMLBlock {
 class SD3ControlNetBlock : public MMDiT {
 public:
     bool joint_attention;
+    int64_t hint_channels;
 
     static bool detect_joint_attention(const String2TensorStorage& tensor_storage_map, const std::string& prefix) {
         return tensor_storage_map.find(prefix + ".context_embedder.weight") != tensor_storage_map.end();
+    }
+
+    static int64_t detect_hint_channels(const String2TensorStorage& tensor_storage_map, const std::string& prefix) {
+        auto it = tensor_storage_map.find(prefix + ".pos_embed_input.proj.weight");
+        return it != tensor_storage_map.end() && it->second.n_dims == 4 ? it->second.ne[2] : 16;
     }
 
     static MMDiTConfig detect_config(const String2TensorStorage& tensor_storage_map, const std::string& prefix) {
@@ -368,8 +377,8 @@ public:
         return config;
     }
 
-    explicit SD3ControlNetBlock(MMDiTConfig config = {}, bool joint_attention = true)
-        : MMDiT(config), joint_attention(joint_attention) {
+    explicit SD3ControlNetBlock(MMDiTConfig config = {}, bool joint_attention = true, int64_t hint_channels = 16)
+        : MMDiT(config), joint_attention(joint_attention), hint_channels(hint_channels) {
         // MMDiT derives the head count from its depth (24 heads for the 24-block SD3 Medium); the ControlNet
         // is shallower but keeps the 64-dim heads
         int64_t num_heads = config.hidden_size / 64;
@@ -389,7 +398,7 @@ public:
         }
         blocks["pos_embed_input"] = std::make_shared<PatchEmbed>(config.input_size,
                                                                  config.patch_size,
-                                                                 config.in_channels,
+                                                                 hint_channels,
                                                                  config.hidden_size,
                                                                  true);
     }
@@ -402,7 +411,7 @@ public:
                                       ggml_tensor* context,
                                       ggml_tensor* y) {
         // x: [N, C, H, W] noisy latent
-        // hint: [N, C, H, W] control latent, VAE mean * scaling_factor
+        // hint: [N, C, H, W] control latent, VAE mean * scaling_factor (inpainting: masked image latent, 1 - mask)
         // guided_hint: pos_embed_input(hint) of an earlier call, [N, H*W/4, hidden_size], or nullptr
         // t: [N, ]
         // context: [N, L, context_size], unused without joint attention
@@ -474,7 +483,8 @@ struct ControlNet : public GGMLRunner {
         : GGMLRunner(backend, weight_manager), version(version), control_net(version), weight_prefix(prefix) {
         if (sd_version_is_sd3(version)) {
             sd3_control_net = std::make_shared<SD3ControlNetBlock>(SD3ControlNetBlock::detect_config(tensor_storage_map, prefix),
-                                                                   SD3ControlNetBlock::detect_joint_attention(tensor_storage_map, prefix));
+                                                                   SD3ControlNetBlock::detect_joint_attention(tensor_storage_map, prefix),
+                                                                   SD3ControlNetBlock::detect_hint_channels(tensor_storage_map, prefix));
             sd3_control_net->init(params_ctx, tensor_storage_map, prefix);
         } else {
             control_net.init(params_ctx, tensor_storage_map, prefix);
@@ -495,6 +505,11 @@ struct ControlNet : public GGMLRunner {
 
     std::string get_desc() override {
         return "control_net";
+    }
+
+    // channels of the SD3 ControlNet hint (16, or 17 for inpainting); 0 for the UNet ControlNets
+    int64_t sd3_hint_channels() const {
+        return sd3_control_net ? sd3_control_net->hint_channels : 0;
     }
 
     void get_param_tensors(std::map<std::string, ggml_tensor*>& tensors) {

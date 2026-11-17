@@ -162,6 +162,34 @@ namespace sd::pipeline {
                sd->first_stage_model->vae_to_diffusion_latents(sd::zeros<float>(mean.shape()));
     }
 
+    // diffusers' SD3 ControlNet inpainting pipeline: the control image with the masked pixels black (-1 in the
+    // VAE's [-1, 1] range), encoded to (mean - shift_factor) * scaling_factor, then 1 - mask resized (nearest) to
+    // the latent size as a 17th channel. mask: [W, H, 1, 1], 1 = repaint.
+    static sd::Tensor<float> encode_sd3_inpaint_control(StableDiffusionGGML* sd,
+                                                        const sd::Tensor<float>& control_rgb,
+                                                        const sd::Tensor<float>& mask) {
+        sd::Tensor<float> vae_output = sd->first_stage_model->encode(sd->n_threads,
+                                                                     control_rgb * (1.0f - mask),
+                                                                     sd->vae_tiling_params,
+                                                                     sd->circular_x,
+                                                                     sd->circular_y);
+        if (vae_output.empty()) {
+            LOG_ERROR("failed to encode masked control image");
+            return {};
+        }
+        sd::Tensor<float> latent = sd->first_stage_model->vae_to_diffusion_latents(sd::ops::chunk(vae_output, 2, 2)[0]);
+        const int64_t W          = latent.shape()[0];
+        const int64_t H          = latent.shape()[1];
+        const int64_t factor     = mask.shape()[0] / W;
+        sd::Tensor<float> keep({W, H, 1, 1});
+        for (int64_t y = 0; y < H; ++y) {
+            for (int64_t x = 0; x < W; ++x) {
+                keep.index(x, y, 0, 0) = 1.0f - mask.index(x * factor, y * factor, 0, 0);
+            }
+        }
+        return sd::ops::concat(latent, keep, 2);
+    }
+
     static std::optional<ImageGenerationLatents> prepare_image_generation_latents(StableDiffusionGGML* sd,
                                                                                   const sd_img_gen_params_t* sd_img_gen_params,
                                                                                   GenerationRequest* request,
@@ -306,7 +334,13 @@ namespace sd::pipeline {
                 LOG_WARN("control image provided but the z-image model has no control net; ignoring");
                 control_image_tensor = {};
             } else if (sd_version_is_sd3(sd->version) && sd->control_net != nullptr) {
-                control_image_tensor = encode_sd3_control_latent(sd, control_image_tensor);
+                if (sd->get_sd3_control_hint_channels() == 17) {
+                    control_image_tensor = encode_sd3_inpaint_control(sd, control_image_tensor, mask_image_tensor);
+                    // the mask only shapes the ControlNet input: diffusers never blends the latents with it
+                    latent_mask = sd::full<float>(latent_mask.shape(), 1.f);
+                } else {
+                    control_image_tensor = encode_sd3_control_latent(sd, control_image_tensor);
+                }
                 if (control_image_tensor.empty()) {
                     return std::nullopt;
                 }

@@ -481,6 +481,9 @@ public:
 
     int get_image_channels() const;
 
+    // channels of the SD3 ControlNet hint (16, or 17 for inpainting); 0 without an SD3 ControlNet
+    int64_t get_sd3_control_hint_channels() const;
+
     int get_image_seq_len(int h, int w);
 
     sd::Tensor<float> generate_init_latent(int width,
